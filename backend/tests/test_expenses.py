@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
 
+from config import get_settings
 from tests.conftest import register_and_verify_user
 
 
@@ -55,6 +57,108 @@ def test_expense_validation_and_insufficient_balance(app, sent_emails):
         json={"amount": "2600.00", "category": "Rent", "description": "Too expensive"},
         headers={"X-CSRF-Token": csrf2},
     ).status_code == 400
+
+
+def test_contribution_updates_shared_dashboard_and_is_idempotent(app, sent_emails):
+    (c1, u1, csrf1), (c2, u2, csrf2), group = _setup_two_member_group(app, sent_emails)
+    tz = get_settings().get_rollover_tz()
+    contribution_date = datetime.now(timezone.utc).astimezone(tz).date()
+    request_data = {
+        "amount": "500.00",
+        "note": "Monthly top-up",
+        "contribution_date": contribution_date.isoformat(),
+        "idempotency_key": "monthly-top-up-500-001",
+        "user_id": u2["id"],
+    }
+
+    created = c1.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json=request_data,
+        headers={"X-CSRF-Token": csrf1},
+    )
+    duplicate = c1.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json=request_data,
+        headers={"X-CSRF-Token": csrf1},
+    )
+    assert created.status_code == 201
+    assert duplicate.status_code == 201
+    assert duplicate.json()["id"] == created.json()["id"]
+    assert created.json()["user_id"] == u1["id"]
+    assert created.json()["note"] == "Monthly top-up"
+    assert (
+        datetime.fromisoformat(created.json()["contributed_at"].replace("Z", "+00:00"))
+        .astimezone(tz)
+        .date()
+        == contribution_date
+    )
+
+    for client in (c1, c2):
+        dashboard = client.get(f"/api/v1/groups/{group['id']}/dashboard").json()
+        assert Decimal(dashboard["total_monthly_budget"]) == Decimal("3000.00")
+        assert Decimal(dashboard["total_monthly_expenses"]) == Decimal("0.00")
+        assert Decimal(dashboard["remaining_monthly_budget"]) == Decimal("3000.00")
+        totals = {
+            entry["user_id"]: Decimal(entry["total_contributed"])
+            for entry in dashboard["individual_contributions"]
+        }
+        assert totals[u1["id"]] == Decimal("1500.00")
+        assert totals[u2["id"]] == Decimal("1500.00")
+
+    assert len(c2.get(f"/api/v1/groups/{group['id']}/contributions").json()) == 3
+
+    expense = c2.post(
+        f"/api/v1/groups/{group['id']}/expenses",
+        json={
+            "amount": "750.00",
+            "category": "Utilities",
+            "description": "Monthly bill",
+            "expense_date": contribution_date.isoformat(),
+        },
+        headers={"X-CSRF-Token": csrf2},
+    )
+    assert expense.status_code == 201
+    dashboard = c1.get(f"/api/v1/groups/{group['id']}/dashboard").json()
+    assert Decimal(dashboard["total_monthly_budget"]) - Decimal(dashboard["total_monthly_expenses"]) == Decimal(
+        "2250.00"
+    )
+    assert Decimal(dashboard["remaining_monthly_budget"]) == Decimal("2250.00")
+
+    assert c1.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json={**request_data, "amount": "1.001", "idempotency_key": "invalid-precision"},
+        headers={"X-CSRF-Token": csrf1},
+    ).status_code == 422
+    assert c1.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json={**request_data, "amount": "-5.00", "idempotency_key": "negative-contribution"},
+        headers={"X-CSRF-Token": csrf1},
+    ).status_code == 422
+    assert c1.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json={
+            **request_data,
+            "contribution_date": (contribution_date + timedelta(days=1)).isoformat(),
+            "idempotency_key": "future-contribution-001",
+        },
+        headers={"X-CSRF-Token": csrf1},
+    ).status_code == 400
+
+    outsider, _, outsider_csrf = register_and_verify_user(
+        app, sent_emails, full_name="Outsider", email="exp_outside@example.com"
+    )
+    assert outsider.get(f"/api/v1/groups/{group['id']}/contributions").status_code == 403
+    assert outsider.post(
+        f"/api/v1/groups/{group['id']}/contributions",
+        json=request_data,
+        headers={"X-CSRF-Token": outsider_csrf},
+    ).status_code == 403
+    assert c2.patch(
+        f"/api/v1/groups/{group['id']}/contributions/{created.json()['id']}",
+        json={"amount": "5000.00"},
+        headers={"X-CSRF-Token": csrf2},
+    ).status_code == 404
+    assert TestClient(app).get(f"/api/v1/groups/{group['id']}/contributions").status_code == 401
 
 
 def test_expense_visibility_filtering_reversal_and_idempotency(app, sent_emails):

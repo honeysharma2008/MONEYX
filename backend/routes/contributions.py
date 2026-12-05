@@ -31,6 +31,7 @@ def create_contribution(
         user_id=current_user.id,
         amount=payload.amount,
         note=payload.note,
+        contribution_date=payload.contribution_date,
         idempotency_key=payload.idempotency_key,
         ip_address=get_client_ip(request),
     )

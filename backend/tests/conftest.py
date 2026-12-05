@@ -20,6 +20,9 @@ os.environ["APP_ENV"] = "testing"
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["COOKIE_SECURE"] = "false"
 os.environ["SMTP_ENABLED"] = "false"
+os.environ["EMAIL_PROVIDER"] = "resend"
+os.environ["RESEND_API_KEY"] = "test-resend-api-key"
+os.environ["SMTP_FROM_EMAIL"] = "noreply@moneyx.test"
 os.environ.setdefault("SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 
 from config import _load_env_file, get_settings
@@ -55,12 +58,20 @@ def setup_test_database() -> Generator[None, None, None]:
 
 @pytest.fixture(autouse=True)
 def clean_state(monkeypatch: pytest.MonkeyPatch) -> Generator[list[dict], None, None]:
+    get_settings.cache_clear()
     rate_limiter.clear_all()
     sent_emails: list[dict] = []
 
-    def _capture_email(*, to_email: str, subject: str, body_text: str) -> None:
+    def _capture_email(
+        *, to_email: str, subject: str, body_text: str, body_html: str | None = None
+    ) -> None:
         sent_emails.append(
-            {"to_email": to_email, "subject": subject, "body_text": body_text}
+            {
+                "to_email": to_email,
+                "subject": subject,
+                "body_text": body_text,
+                "body_html": body_html,
+            }
         )
 
     monkeypatch.setattr(auth_service, "send_transactional_email", _capture_email)
@@ -74,6 +85,7 @@ def clean_state(monkeypatch: pytest.MonkeyPatch) -> Generator[list[dict], None, 
 
     yield sent_emails
     rate_limiter.clear_all()
+    get_settings.cache_clear()
 
 
 @pytest.fixture()

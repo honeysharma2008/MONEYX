@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -27,6 +27,7 @@ def validate_positive_money(value: Decimal) -> Decimal:
 class CreateContributionRequest(BaseModel):
     amount: Decimal = Field(..., gt=0)
     note: str | None = Field(default=None, max_length=255)
+    contribution_date: date | None = None
     idempotency_key: str | None = Field(default=None, min_length=4, max_length=100)
 
     @field_validator("amount")

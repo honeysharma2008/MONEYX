@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from config import get_settings
 from fastapi.testclient import TestClient
 from models.session import UserSession
 from models.user import AuthToken, User
@@ -11,6 +14,8 @@ from security.password import verify_password
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from services import auth_service
+from security.password import hash_token
 from tests.conftest import extract_token_from_email, register_and_verify_user
 
 
@@ -38,6 +43,13 @@ def test_registration_password_hashing_and_verification(
     assert user is not None
     assert user.password_hash.startswith("$argon2id$")
     assert verify_password("StrongPass!123", user.password_hash)
+    token = extract_token_from_email(sent_emails[-1]["body_text"])
+    token_row = db_session.scalar(
+        select(AuthToken).where(AuthToken.user_id == user.id)
+    )
+    assert token_row is not None
+    assert token_row.token_hash == hash_token(token)
+    assert token_row.token_hash != token
 
     # Cannot log in before verifying email.
     pre_login = client.post(
@@ -46,7 +58,6 @@ def test_registration_password_hashing_and_verification(
     )
     assert pre_login.status_code == 403
 
-    token = extract_token_from_email(sent_emails[-1]["body_text"])
     vresp = client.post("/api/v1/auth/verify-email", json={"token": token})
     assert vresp.status_code == 200
 
@@ -65,6 +76,143 @@ def test_duplicate_email_rejected(client: TestClient) -> None:
     assert client.post("/api/v1/auth/register", json=payload).status_code == 201
     dup = client.post("/api/v1/auth/register", json=payload)
     assert dup.status_code == 409
+
+
+def test_development_registration_still_requires_email_verification(
+    client: TestClient,
+    db_session: Session,
+    sent_emails: list[dict],
+    monkeypatch,
+) -> None:
+    development_settings = replace(
+        get_settings(),
+        app_env="development",
+        smtp_enabled=False,
+    )
+    monkeypatch.setattr(auth_service, "get_settings", lambda: development_settings)
+    payload = {
+        "full_name": "Local User",
+        "email": "local@example.com",
+        "password": "StrongPass!123",
+        "confirm_password": "StrongPass!123",
+    }
+
+    registered = client.post("/api/v1/auth/register", json=payload)
+
+    assert registered.status_code == 201
+    assert registered.json()["email_verified"] is False
+    user = db_session.scalar(select(User).where(User.email == "local@example.com"))
+    assert user is not None
+    assert user.password_hash.startswith("$argon2id$")
+    assert user.password_hash != payload["password"]
+    token = extract_token_from_email(sent_emails[-1]["body_text"])
+    assert "/verify-email.html?token=" in sent_emails[-1]["body_text"]
+
+    blocked_login = client.post(
+        "/api/v1/auth/login",
+        json={"email": payload["email"], "password": payload["password"]},
+    )
+    assert blocked_login.status_code == 403
+    assert client.post("/api/v1/auth/verify-email", json={"token": token}).status_code == 200
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"email": payload["email"], "password": payload["password"]},
+    )
+    assert login.status_code == 200
+    assert client.get("/api/v1/auth/me").status_code == 200
+
+
+def test_registration_fails_before_creating_user_without_email_configuration(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch,
+) -> None:
+    settings = replace(
+        get_settings(),
+        email_provider="resend",
+        resend_api_key="",
+    )
+    monkeypatch.setattr(auth_service, "get_settings", lambda: settings)
+    payload = {
+        "full_name": "No Mail User",
+        "email": "no-mail@example.com",
+        "password": "StrongPass!123",
+        "confirm_password": "StrongPass!123",
+    }
+
+    response = client.post("/api/v1/auth/register", json=payload)
+
+    assert response.status_code == 503
+    assert "RESEND_API_KEY is missing" in response.json()["detail"]
+    assert db_session.scalar(
+        select(User).where(User.email == payload["email"])
+    ) is None
+
+
+def test_resend_verification_replaces_token_without_duplicate_user(
+    client: TestClient,
+    db_session: Session,
+    sent_emails: list[dict],
+) -> None:
+    payload = {
+        "full_name": "Resend User",
+        "email": "resend@example.com",
+        "password": "StrongPass!123",
+        "confirm_password": "StrongPass!123",
+    }
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 201
+    first_token = extract_token_from_email(sent_emails[-1]["body_text"])
+
+    resend = client.post(
+        "/api/v1/auth/resend-verification",
+        json={"email": payload["email"]},
+    )
+
+    assert resend.status_code == 200
+    assert len(sent_emails) == 2
+    second_token = extract_token_from_email(sent_emails[-1]["body_text"])
+    assert first_token != second_token
+    assert client.post(
+        "/api/v1/auth/verify-email", json={"token": first_token}
+    ).status_code == 400
+    assert client.post(
+        "/api/v1/auth/verify-email", json={"token": second_token}
+    ).status_code == 200
+    assert db_session.scalar(
+        select(User).where(User.email == payload["email"])
+    ) is not None
+
+
+def test_invalid_and_expired_verification_tokens_are_rejected(
+    client: TestClient,
+    db_session: Session,
+    sent_emails: list[dict],
+) -> None:
+    payload = {
+        "full_name": "Expired User",
+        "email": "expired@example.com",
+        "password": "StrongPass!123",
+        "confirm_password": "StrongPass!123",
+    }
+    assert client.post("/api/v1/auth/register", json=payload).status_code == 201
+    token = extract_token_from_email(sent_emails[-1]["body_text"])
+    token_row = db_session.scalar(
+        select(AuthToken).where(AuthToken.token_type == "email_verification")
+    )
+    assert token_row is not None
+    token_row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+    db_session.commit()
+
+    invalid = client.post(
+        "/api/v1/auth/verify-email",
+        json={"token": "invalid-verification-token"},
+    )
+    expired = client.post("/api/v1/auth/verify-email", json={"token": token})
+
+    assert invalid.status_code == 400
+    assert expired.status_code == 400
+    user = db_session.scalar(select(User).where(User.email == payload["email"]))
+    assert user is not None and user.email_verified is False
 
 
 def test_invalid_login_uses_generic_error_and_rate_limits(
@@ -133,7 +281,7 @@ def test_session_expiration_logout_and_multi_device(
     # Simulate session expiration on device 1.
     sess1 = db_session.scalar(
         select(UserSession).where(
-            UserSession.user_id == user["id"], UserSession.revoked_at.is_(None)
+            UserSession.user_id == uuid.UUID(user["id"]), UserSession.revoked_at.is_(None)
         )
     )
     assert sess1 is not None

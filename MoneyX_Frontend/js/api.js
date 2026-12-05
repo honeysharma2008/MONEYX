@@ -40,6 +40,13 @@
     }
     if (!response.ok) {
       const detail = payload && typeof payload === "object" ? (payload.detail || payload.message) : payload;
+      if (Array.isArray(detail)) {
+        const messages = detail.map(error => {
+          const location = Array.isArray(error.loc) ? error.loc.slice(1).join(".") : "";
+          return `${location ? `${location}: ` : ""}${error.msg || "Invalid value."}`;
+        });
+        throw new Error(messages.join(" "));
+      }
       throw new Error(typeof detail === "string" ? detail : `Request failed (${response.status}).`);
     }
     if (payload && typeof payload === "object" && payload.csrf_token) {
@@ -49,6 +56,11 @@
     }
     return payload;
   }
+
+  const listContributions = id => request(`/groups/${encodeURIComponent(id)}/contributions`);
+  const createContribution = (id, data) => request(`/groups/${encodeURIComponent(id)}/contributions`, { method: "POST", body: data });
+  listContributions.list = listContributions;
+  listContributions.create = createContribution;
 
   window.MoneyXAPI = {
     request,
@@ -70,7 +82,8 @@
       invite: id => request(`/groups/${encodeURIComponent(id)}/invitations`, { method: "POST", body: {} }),
       join: data => request("/invitations/join", { method: "POST", body: data })
     },
-    contributions: id => request(`/groups/${encodeURIComponent(id)}/contributions`),
+    contributions: listContributions,
+    createContribution,
     expenses: {
       list: (id, query = "") => request(`/groups/${encodeURIComponent(id)}/expenses${query}`),
       create: (id, data) => request(`/groups/${encodeURIComponent(id)}/expenses`, { method: "POST", body: data }),
@@ -85,7 +98,7 @@
       mine: id => request(`/groups/${encodeURIComponent(id)}/savings/me`),
       deposit: (id, data) => request(`/groups/${encodeURIComponent(id)}/savings/deposit`, { method: "POST", body: data }),
       withdraw: (id, data) => request(`/groups/${encodeURIComponent(id)}/savings/withdraw`, { method: "POST", body: data }),
-      transactions: id => request(`/groups/${encodeURIComponent(id)}/savings/transactions`)
+      transactions: (id, query = "") => request(`/groups/${encodeURIComponent(id)}/savings/transactions${query}`)
     },
     dashboard: id => request(`/groups/${encodeURIComponent(id)}/dashboard`),
     reports: id => request(`/groups/${encodeURIComponent(id)}/reports/monthly`)

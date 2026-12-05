@@ -5,7 +5,7 @@ Vanilla HTML, CSS and JavaScript frontend for MoneyX. No React, Node.js, build s
 ## Included pages
 
 - Login, registration, forgot/reset password and email verification
-- Dashboard
+- Dashboard with group contributions, shared balances and recent expenses
 - Groups, create/join groups and group details/invitations
 - Expense entry and expense history
 - Individual and group savings
@@ -51,8 +51,11 @@ HTML files using `file://`.
 
 No Node.js is required.
 
-Email verification and password-reset links require SMTP configuration in `backend/.env`.
-With `SMTP_ENABLED=false`, the API does not send email.
+Email verification and password-reset links are sent with Resend by default. Set
+`RESEND_API_KEY` and `SMTP_FROM_EMAIL` in `backend/.env`; verify the sender domain with
+Resend before sending. To use SMTP instead, set `EMAIL_PROVIDER=smtp` and configure
+`SMTP_ENABLED`, `SMTP_HOST`, and the SMTP credentials. Missing or rejected provider
+configuration is returned as an error rather than reported as a successful send.
 
 ## 3. Security notes
 

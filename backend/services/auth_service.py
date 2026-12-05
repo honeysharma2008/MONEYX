@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import html
+import json
 import logging
 import smtplib
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from fastapi import HTTPException, status
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config import get_settings
+from config import Settings, get_settings
 from models.group import Group
 from models.group_member import GroupMember
 from models.session import UserSession
@@ -30,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # Precomputed dummy Argon2id hash to equalize timing when a login email does not exist.
 _DUMMY_HASH = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+_RESEND_API_URL = "https://api.resend.com/emails"
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -38,11 +44,110 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
-def send_transactional_email(*, to_email: str, subject: str, body_text: str) -> None:
-    """Send transactional email via environment-configured SMTP using Python stdlib."""
+def validate_email_delivery_configuration(settings: Settings | None = None) -> None:
+    settings = settings or get_settings()
+    if settings.email_provider == "resend":
+        if not settings.resend_api_key:
+            logger.error("Email delivery is not configured: RESEND_API_KEY is missing.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Email delivery is not configured: RESEND_API_KEY is missing.",
+            )
+    elif settings.email_provider == "smtp":
+        if not settings.smtp_enabled:
+            logger.error("Email delivery is not configured: SMTP_ENABLED is false.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Email delivery is not configured: SMTP_ENABLED is false.",
+            )
+        if not settings.smtp_host or settings.smtp_host == "smtp.example.com":
+            logger.error("Email delivery is not configured: SMTP_HOST is a placeholder.")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Email delivery is not configured: SMTP_HOST is a placeholder.",
+            )
+    else:
+        logger.error("Unsupported EMAIL_PROVIDER value: %s", settings.email_provider)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Email delivery is not configured: EMAIL_PROVIDER must be resend or smtp.",
+        )
+
+    if (
+        not settings.smtp_from_email
+        or settings.smtp_from_email.lower().endswith(".example.com")
+    ):
+        logger.error("Email delivery is not configured: SMTP_FROM_EMAIL is a placeholder.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Email delivery is not configured: set SMTP_FROM_EMAIL to your verified sender address.",
+        )
+
+
+def send_transactional_email(
+    *,
+    to_email: str,
+    subject: str,
+    body_text: str,
+    body_html: str | None = None,
+) -> None:
+    """Deliver transactional mail through the configured Resend API or SMTP provider."""
     settings = get_settings()
-    if not settings.smtp_enabled:
-        logger.info("SMTP disabled; skipped email dispatch for subject=%s", subject)
+    validate_email_delivery_configuration(settings)
+
+    if settings.email_provider == "resend":
+        payload = {
+            "from": f"MoneyX <{settings.smtp_from_email}>",
+            "to": [to_email],
+            "subject": subject,
+            "text": body_text,
+        }
+        if body_html is not None:
+            payload["html"] = body_html
+        request = Request(
+            _RESEND_API_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {settings.resend_api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=15) as response:
+                if not 200 <= response.status < 300:
+                    logger.error(
+                        "Resend rejected email with HTTP %s.",
+                        response.status,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Resend rejected the email (HTTP {response.status}).",
+                    )
+                response.read()
+        except HTTPError as exc:
+            response_body = exc.read(2048).decode("utf-8", errors="replace")
+            logger.error(
+                "Resend rejected email with HTTP %s: %s",
+                exc.code,
+                response_body,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Resend rejected the email (HTTP {exc.code}); check backend logs for provider details.",
+            ) from exc
+        except URLError as exc:
+            logger.error("Could not connect to Resend: %s", exc.reason)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not connect to Resend; check backend network settings.",
+            ) from exc
+        except OSError as exc:
+            logger.exception("Resend email request failed: %s", type(exc).__name__)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Resend email request failed; check backend logs for details.",
+            ) from exc
         return
 
     msg = EmailMessage()
@@ -50,13 +155,66 @@ def send_transactional_email(*, to_email: str, subject: str, body_text: str) -> 
     msg["From"] = settings.smtp_from_email
     msg["To"] = to_email
     msg.set_content(body_text)
+    if body_html is not None:
+        msg.add_alternative(body_html, subtype="html")
 
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
-        if settings.smtp_use_tls:
-            server.starttls()
-        if settings.smtp_username:
-            server.login(settings.smtp_username, settings.smtp_password)
-        server.send_message(msg)
+    try:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
+            if settings.smtp_use_tls:
+                server.starttls()
+            if settings.smtp_username:
+                server.login(settings.smtp_username, settings.smtp_password)
+            server.send_message(msg)
+    except (smtplib.SMTPException, OSError) as exc:
+        logger.exception("SMTP email delivery failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SMTP email delivery failed; check backend logs for the exact provider error.",
+        ) from exc
+
+
+def _send_verification_email(user: User, raw_token: str, settings) -> None:
+    verify_url = (
+        f"{settings.frontend_base_url.rstrip('/')}/verify-email.html"
+        f"?token={raw_token}"
+    )
+    safe_name = html.escape(user.full_name)
+    safe_url = html.escape(verify_url, quote=True)
+    body_text = (
+        f"Hello {user.full_name},\n\n"
+        f"Verify your MoneyX email address using this secure link:\n{verify_url}\n\n"
+        f"This link expires in {settings.email_verify_ttl_minutes} minutes. "
+        "If you did not create this account, you can ignore this email."
+    )
+    body_html = f"""\
+<!doctype html>
+<html lang="en">
+  <body style="margin:0;background:#f4f7f5;color:#18251f;font-family:Arial,sans-serif">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="padding:32px 12px">
+      <tr><td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#fff;border-radius:16px;padding:36px">
+          <tr><td>
+            <p style="margin:0 0 24px;color:#16865b;font-size:14px;font-weight:bold;letter-spacing:2px">MONEYX</p>
+            <h1 style="margin:0 0 16px;font-size:25px">Verify your email address</h1>
+            <p style="font-size:16px;line-height:1.6">Hello {safe_name},</p>
+            <p style="font-size:16px;line-height:1.6">Confirm your email to finish setting up your MoneyX account.</p>
+            <p style="margin:28px 0">
+              <a href="{safe_url}" style="display:inline-block;border-radius:8px;background:#16865b;color:#fff;padding:14px 22px;text-decoration:none;font-weight:bold">Verify email</a>
+            </p>
+            <p style="font-size:14px;line-height:1.6;color:#59665f">This secure link expires in {settings.email_verify_ttl_minutes} minutes. If you did not create this account, you can ignore this email.</p>
+            <p style="font-size:12px;line-height:1.6;color:#78837d">If the button does not work, copy this link into your browser:<br><a href="{safe_url}" style="color:#16865b">{safe_url}</a></p>
+          </td></tr>
+        </table>
+      </td></tr>
+    </table>
+  </body>
+</html>"""
+    send_transactional_email(
+        to_email=user.email,
+        subject="Verify your MoneyX email address",
+        body_text=body_text,
+        body_html=body_html,
+    )
 
 
 def _issue_auth_token(
@@ -96,6 +254,7 @@ def register_user(
     ip_address: str | None = None,
 ) -> tuple[User, str]:
     settings = get_settings()
+    validate_email_delivery_configuration(settings)
     existing = db.scalar(select(User).where(User.email == email))
     if existing is not None:
         raise HTTPException(
@@ -111,7 +270,16 @@ def register_user(
         is_active=True,
     )
     db.add(user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if db.scalar(select(User.id).where(User.email == email)) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with this email already exists.",
+            ) from None
+        raise
 
     raw_token = _issue_auth_token(
         db,
@@ -131,16 +299,7 @@ def register_user(
     db.commit()
     db.refresh(user)
 
-    verify_url = f"{settings.frontend_base_url.rstrip('/')}/verify-email?token={raw_token}"
-    send_transactional_email(
-        to_email=user.email,
-        subject="Verify your MoneyX account",
-        body_text=(
-            f"Hello {user.full_name},\n\n"
-            f"Please verify your MoneyX email address using this link:\n{verify_url}\n\n"
-            f"This link expires in {settings.email_verify_ttl_minutes} minutes."
-        ),
-    )
+    _send_verification_email(user, raw_token, settings)
     return user, raw_token
 
 
@@ -198,6 +357,7 @@ def resend_verification_email(
     email: str,
 ) -> str | None:
     settings = get_settings()
+    validate_email_delivery_configuration(settings)
     user = db.scalar(select(User).where(User.email == email))
     if (
         user is None
@@ -215,16 +375,7 @@ def resend_verification_email(
     )
     db.commit()
 
-    verify_url = f"{settings.frontend_base_url.rstrip('/')}/verify-email?token={raw_token}"
-    send_transactional_email(
-        to_email=user.email,
-        subject="Verify your MoneyX account",
-        body_text=(
-            f"Hello {user.full_name},\n\n"
-            f"Please verify your MoneyX email address using this link:\n{verify_url}\n\n"
-            f"This link expires in {settings.email_verify_ttl_minutes} minutes."
-        ),
-    )
+    _send_verification_email(user, raw_token, settings)
     return raw_token
 
 
@@ -369,6 +520,7 @@ def request_password_reset(
     ip_address: str | None = None,
 ) -> str | None:
     settings = get_settings()
+    validate_email_delivery_configuration(settings)
     user = db.scalar(select(User).where(User.email == email))
     if user is None or not user.is_active or user.deleted_at is not None:
         return None
@@ -389,7 +541,10 @@ def request_password_reset(
     )
     db.commit()
 
-    reset_url = f"{settings.frontend_base_url.rstrip('/')}/reset-password?token={raw_token}"
+    reset_url = (
+        f"{settings.frontend_base_url.rstrip('/')}/reset-password.html"
+        f"?token={raw_token}"
+    )
     send_transactional_email(
         to_email=user.email,
         subject="Reset your MoneyX password",
