@@ -11,6 +11,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from config import get_settings
 from models.contribution import Contribution
 from models.expense import Expense
 from models.group_member import GroupMember
@@ -35,24 +36,76 @@ from services.rollover_service import ensure_monthly_budget_exists
 from services.savings_service import build_group_savings_overview
 
 
-def _member_contributions_for_budget(
-    db: Session, *, budget_id: uuid.UUID
-) -> list[MemberContributionSummary]:
+def _member_contributions_by_budget(
+    db: Session, *, budget_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, list[MemberContributionSummary]]:
+    if not budget_ids:
+        return {}
+
     rows = db.execute(
-        select(User.id, User.full_name, func.sum(Contribution.amount))
-        .join(User, User.id == Contribution.user_id)
-        .where(Contribution.budget_id == budget_id)
-        .group_by(User.id, User.full_name)
-        .order_by(func.sum(Contribution.amount).desc(), User.full_name.asc())
-    ).all()
-    return [
-        MemberContributionSummary(
-            user_id=uid,
-            full_name=full_name,
-            total_contributed=Decimal(total).quantize(Decimal("0.01")),
+        select(
+            Contribution.budget_id,
+            User.id,
+            User.full_name,
+            func.sum(Contribution.amount),
         )
-        for uid, full_name, total in rows
-    ]
+        .join(User, User.id == Contribution.user_id)
+        .where(Contribution.budget_id.in_(budget_ids))
+        .group_by(Contribution.budget_id, User.id, User.full_name)
+        .order_by(
+            Contribution.budget_id,
+            func.sum(Contribution.amount).desc(),
+            User.full_name.asc(),
+        )
+    )
+
+    summaries = {budget_id: [] for budget_id in budget_ids}
+    for budget_id, user_id, full_name, total in rows:
+        summaries[budget_id].append(
+            MemberContributionSummary(
+                user_id=user_id,
+                full_name=full_name,
+                total_contributed=Decimal(total).quantize(Decimal("0.01")),
+            )
+        )
+    return summaries
+
+
+def _to_monthly_budget_response(
+    budget: MonthlyBudget,
+    member_contributions: list[MemberContributionSummary],
+) -> MonthlyBudgetResponse:
+    return MonthlyBudgetResponse(
+        id=budget.id,
+        group_id=budget.group_id,
+        year=budget.year,
+        month=budget.month,
+        total_contributions=budget.total_contributions,
+        total_expenses=budget.total_expenses,
+        total_settled_exit=budget.total_settled_exit,
+        remaining_balance=budget.remaining_balance,
+        status=budget.status,
+        rollover_processed_at=budget.rollover_processed_at,
+        created_at=budget.created_at,
+        updated_at=budget.updated_at,
+        member_contributions=member_contributions,
+    )
+
+
+def _to_contribution_response(db: Session, contribution: Contribution) -> ContributionResponse:
+    user_name = db.scalar(select(User.full_name).where(User.id == contribution.user_id))
+    return ContributionResponse(
+        id=contribution.id,
+        group_id=contribution.group_id,
+        budget_id=contribution.budget_id,
+        user_id=contribution.user_id,
+        user_full_name=user_name,
+        amount=contribution.amount,
+        note=contribution.note,
+        settled_on_exit=contribution.settled_on_exit,
+        contributed_at=contribution.contributed_at,
+        created_at=contribution.created_at,
+    )
 
 
 def get_current_budget(
@@ -67,21 +120,10 @@ def get_current_budget(
     db.commit()
     db.refresh(budget)
 
-    contribs = _member_contributions_for_budget(db, budget_id=budget.id)
-    return MonthlyBudgetResponse(
-        id=budget.id,
-        group_id=budget.group_id,
-        year=budget.year,
-        month=budget.month,
-        total_contributions=budget.total_contributions,
-        total_expenses=budget.total_expenses,
-        total_settled_exit=budget.total_settled_exit,
-        remaining_balance=budget.remaining_balance,
-        status=budget.status,
-        rollover_processed_at=budget.rollover_processed_at,
-        created_at=budget.created_at,
-        updated_at=budget.updated_at,
-        member_contributions=contribs,
+    member_contributions = _member_contributions_by_budget(db, budget_ids=[budget.id])
+    return _to_monthly_budget_response(
+        budget,
+        member_contributions[budget.id],
     )
 
 
@@ -99,23 +141,12 @@ def get_budget_history(
             .order_by(MonthlyBudget.year.desc(), MonthlyBudget.month.desc())
         ).all()
     )
+    member_contributions = _member_contributions_by_budget(
+        db, budget_ids=[budget.id for budget in budgets]
+    )
     return [
-        MonthlyBudgetResponse(
-            id=b.id,
-            group_id=b.group_id,
-            year=b.year,
-            month=b.month,
-            total_contributions=b.total_contributions,
-            total_expenses=b.total_expenses,
-            total_settled_exit=b.total_settled_exit,
-            remaining_balance=b.remaining_balance,
-            status=b.status,
-            rollover_processed_at=b.rollover_processed_at,
-            created_at=b.created_at,
-            updated_at=b.updated_at,
-            member_contributions=_member_contributions_for_budget(db, budget_id=b.id),
-        )
-        for b in budgets
+        _to_monthly_budget_response(budget, member_contributions[budget.id])
+        for budget in budgets
     ]
 
 
@@ -126,6 +157,7 @@ def add_contribution(
     user_id: uuid.UUID,
     amount: Decimal,
     note: str | None,
+    contribution_date: date | None = None,
     idempotency_key: str | None = None,
     ip_address: str | None = None,
 ) -> ContributionResponse:
@@ -140,21 +172,18 @@ def add_contribution(
             )
         )
         if existing is not None:
-            user_name = db.scalar(select(User.full_name).where(User.id == existing.user_id))
-            return ContributionResponse(
-                id=existing.id,
-                group_id=existing.group_id,
-                budget_id=existing.budget_id,
-                user_id=existing.user_id,
-                user_full_name=user_name,
-                amount=existing.amount,
-                note=existing.note,
-                settled_on_exit=existing.settled_on_exit,
-                contributed_at=existing.contributed_at,
-                created_at=existing.created_at,
-            )
+            return _to_contribution_response(db, existing)
 
+    tz = get_settings().get_rollover_tz()
+    local_today = datetime.now(timezone.utc).astimezone(tz).date()
+    effective_date = contribution_date or local_today
     year, month = get_current_period()
+    if effective_date > local_today or (effective_date.year, effective_date.month) != (year, month):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Contributions must be dated within the current open month and not in the future.",
+        )
+
     ensure_monthly_budget_exists(db, group_id=group.id, year=year, month=month)
 
     budget = db.scalar(
@@ -172,7 +201,18 @@ def add_contribution(
             detail="Current monthly budget is not open for contributions.",
         )
 
-    now = datetime.now(timezone.utc)
+    if idempotency_key:
+        existing = db.scalar(
+            select(Contribution).where(
+                Contribution.group_id == group_id,
+                Contribution.user_id == user_id,
+                Contribution.idempotency_key == idempotency_key,
+            )
+        )
+        if existing is not None:
+            return _to_contribution_response(db, existing)
+
+    now = datetime.combine(effective_date, datetime.now(tz).timetz()).astimezone(timezone.utc)
     before_budget = {
         "total_contributions": str(budget.total_contributions),
         "remaining_balance": str(budget.remaining_balance),
@@ -223,19 +263,7 @@ def add_contribution(
     db.commit()
     db.refresh(contribution)
 
-    user_name = db.scalar(select(User.full_name).where(User.id == user_id))
-    return ContributionResponse(
-        id=contribution.id,
-        group_id=contribution.group_id,
-        budget_id=contribution.budget_id,
-        user_id=contribution.user_id,
-        user_full_name=user_name,
-        amount=contribution.amount,
-        note=contribution.note,
-        settled_on_exit=contribution.settled_on_exit,
-        contributed_at=contribution.contributed_at,
-        created_at=contribution.created_at,
-    )
+    return _to_contribution_response(db, contribution)
 
 
 def list_contributions(
@@ -386,14 +414,14 @@ def build_dashboard(
         for gm, u in member_rows
     ]
 
-    contribs = _member_contributions_for_budget(db, budget_id=budget.id)
+    contribs = _member_contributions_by_budget(db, budget_ids=[budget.id])[budget.id]
     savings_overview = build_group_savings_overview(db, group=group)
 
     recent_rows = db.execute(
         select(Expense, User.full_name)
         .join(User, User.id == Expense.user_id)
         .where(Expense.group_id == group.id)
-        .order_by(Expense.created_at.desc())
+        .order_by(Expense.expense_date.desc(), Expense.created_at.desc())
         .limit(10)
     ).all()
     recent_expenses = [
@@ -483,7 +511,7 @@ def build_monthly_report(
     period_start = date(year, month, 1)
     period_end = date(year, month, last_day)
 
-    contribs = _member_contributions_for_budget(db, budget_id=budget.id)
+    contribs = _member_contributions_by_budget(db, budget_ids=[budget.id])[budget.id]
     category_spending, individual_spending = _aggregate_spending(
         db, group_id=group.id, period_start=period_start, period_end=period_end
     )

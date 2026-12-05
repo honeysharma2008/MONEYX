@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import smtplib
+from io import BytesIO
+from urllib.error import HTTPError
 from unittest.mock import MagicMock
 
+import pytest
+from fastapi import HTTPException
 from config import get_settings
 from services import auth_service
 
@@ -134,6 +139,7 @@ def test_session_cookie_security_no_leakage_and_request_size_limit(app, sent_ema
 
 
 def test_smtp_stdlib_dispatch(monkeypatch):
+    monkeypatch.setenv("EMAIL_PROVIDER", "smtp")
     monkeypatch.setenv("SMTP_ENABLED", "true")
     monkeypatch.setenv("SMTP_HOST", "smtp.example.local")
     monkeypatch.setenv("SMTP_PORT", "587")
@@ -160,3 +166,75 @@ def test_smtp_stdlib_dispatch(monkeypatch):
 
     monkeypatch.setenv("SMTP_ENABLED", "false")
     get_settings.cache_clear()
+
+
+def test_resend_provider_sends_configured_html_email(monkeypatch):
+    monkeypatch.setenv("EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@moneyx.test")
+    get_settings.cache_clear()
+
+    mock_response = MagicMock()
+    mock_response.status = 200
+    mock_urlopen = MagicMock()
+    mock_urlopen.return_value.__enter__.return_value = mock_response
+    monkeypatch.setattr(auth_service, "urlopen", mock_urlopen)
+
+    auth_service.send_transactional_email(
+        to_email="recipient@example.test",
+        subject="Verify your MoneyX email address",
+        body_text="Verify your account.",
+        body_html="<p>Verify your account.</p>",
+    )
+
+    request = mock_urlopen.call_args.args[0]
+    payload = json.loads(request.data)
+    assert request.full_url == "https://api.resend.com/emails"
+    assert request.get_header("Authorization") == "Bearer test-resend-key"
+    assert payload["from"] == "MoneyX <noreply@moneyx.test>"
+    assert payload["to"] == ["recipient@example.test"]
+    assert payload["html"] == "<p>Verify your account.</p>"
+    mock_urlopen.assert_called_once()
+
+
+def test_resend_missing_key_fails_instead_of_skipping(monkeypatch):
+    monkeypatch.setenv("EMAIL_PROVIDER", "resend")
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@moneyx.test")
+    get_settings.cache_clear()
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_service.send_transactional_email(
+            to_email="recipient@example.test",
+            subject="Test",
+            body_text="Test",
+        )
+
+    assert exc_info.value.status_code == 503
+    assert "RESEND_API_KEY is missing" in exc_info.value.detail
+
+
+def test_resend_rejection_is_logged_and_reported(monkeypatch, caplog):
+    monkeypatch.setenv("EMAIL_PROVIDER", "resend")
+    monkeypatch.setenv("RESEND_API_KEY", "test-resend-key")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@moneyx.test")
+    get_settings.cache_clear()
+    error = HTTPError(
+        "https://api.resend.com/emails",
+        403,
+        "Forbidden",
+        {},
+        BytesIO(b'{"message":"domain is not verified"}'),
+    )
+    monkeypatch.setattr(auth_service, "urlopen", MagicMock(side_effect=error))
+
+    with pytest.raises(HTTPException) as exc_info:
+        auth_service.send_transactional_email(
+            to_email="recipient@example.test",
+            subject="Test",
+            body_text="Test",
+        )
+
+    assert exc_info.value.status_code == 503
+    assert "HTTP 403" in exc_info.value.detail
+    assert "domain is not verified" in caplog.text

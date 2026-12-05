@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -95,7 +96,7 @@ def test_invalid_expired_revoked_and_duplicate_membership(app, db_session, sent_
         json={"max_uses": 2},
         headers={"X-CSRF-Token": csrf1},
     ).json()
-    inv_row = db_session.scalar(select(Invitation).where(Invitation.id == inv2["id"]))
+    inv_row = db_session.scalar(select(Invitation).where(Invitation.id == uuid.UUID(inv2["id"])))
     inv_row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
     db_session.commit()
     assert c2.post(

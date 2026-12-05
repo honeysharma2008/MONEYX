@@ -58,6 +58,8 @@ def get_group_expenses(
     month: int | None = Query(default=None, ge=1, le=12),
     search: str | None = Query(default=None, max_length=200),
     mine_only: bool = Query(default=False),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ExpenseResponse]:
@@ -74,6 +76,8 @@ def get_group_expenses(
         month=month,
         search=search,
         mine_only=mine_only,
+        limit=limit,
+        offset=offset,
     )
 
 

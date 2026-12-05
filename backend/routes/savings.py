@@ -117,6 +117,8 @@ def withdraw_savings(
 def savings_transactions(
     group_id: uuid.UUID,
     member_id: uuid.UUID | None = Query(default=None),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SavingsTransactionResponse]:
@@ -125,4 +127,6 @@ def savings_transactions(
         group_id=group_id,
         user_id=current_user.id,
         member_id=member_id,
+        limit=limit,
+        offset=offset,
     )

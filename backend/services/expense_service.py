@@ -201,6 +201,8 @@ def list_expenses(
     month: int | None = None,
     search: str | None = None,
     mine_only: bool = False,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[ExpenseResponse]:
     require_group_member(db, group_id, user_id, allow_closed=True)
 
@@ -238,6 +240,8 @@ def list_expenses(
         stmt = stmt.where(Expense.description.ilike(f"%{escaped}%", escape="\\"))
 
     stmt = stmt.order_by(Expense.expense_date.desc(), Expense.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
     rows = db.execute(stmt).all()
     return [_to_response(expense, full_name) for expense, full_name in rows]
 

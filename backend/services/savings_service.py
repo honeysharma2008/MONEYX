@@ -372,6 +372,8 @@ def list_savings_transactions(
     group_id: uuid.UUID,
     user_id: uuid.UUID,
     member_id: uuid.UUID | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[SavingsTransactionResponse]:
     require_group_member(db, group_id, user_id, allow_closed=True)
     stmt = (
@@ -382,6 +384,8 @@ def list_savings_transactions(
     if member_id is not None:
         stmt = stmt.where(SavingsTransaction.user_id == member_id)
     stmt = stmt.order_by(SavingsTransaction.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
 
     rows = db.execute(stmt).all()
     return [

@@ -100,6 +100,8 @@ class Settings:
     smtp_password: str
     smtp_use_tls: bool
     smtp_from_email: str
+    email_provider: str
+    resend_api_key: str
 
     scheduler_enabled: bool
     rollover_timezone: str
@@ -148,6 +150,10 @@ def get_settings() -> Settings:
         cookie_samesite = "lax"
 
     cookie_domain = os.getenv("COOKIE_DOMAIN", "").strip() or None
+    smtp_enabled = _parse_bool(os.getenv("SMTP_ENABLED"), False)
+    email_provider = os.getenv(
+        "EMAIL_PROVIDER", "smtp" if smtp_enabled else "resend"
+    ).strip().lower()
 
     return Settings(
         app_env=app_env,
@@ -191,13 +197,15 @@ def get_settings() -> Settings:
             os.getenv("CORS_ORIGINS"), ["http://localhost:5500", "http://127.0.0.1:5500"]
         ),
         frontend_base_url=os.getenv("FRONTEND_BASE_URL", "http://localhost:5500").strip(),
-        smtp_enabled=_parse_bool(os.getenv("SMTP_ENABLED"), False),
+        smtp_enabled=smtp_enabled,
         smtp_host=os.getenv("SMTP_HOST", "localhost").strip(),
         smtp_port=_parse_int(os.getenv("SMTP_PORT"), 587),
         smtp_username=os.getenv("SMTP_USERNAME", "").strip(),
         smtp_password=os.getenv("SMTP_PASSWORD", ""),
         smtp_use_tls=_parse_bool(os.getenv("SMTP_USE_TLS"), True),
         smtp_from_email=os.getenv("SMTP_FROM_EMAIL", "noreply@moneyx.example.com").strip(),
+        email_provider=email_provider,
+        resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
         scheduler_enabled=_parse_bool(os.getenv("SCHEDULER_ENABLED"), True),
         rollover_timezone=os.getenv("ROLLOVER_TIMEZONE", "UTC").strip(),
     )
