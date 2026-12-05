@@ -240,5 +240,10 @@
   async function renderPage(){if(["login","register","forgot","reset","verify"].includes(page)){({login:renderLogin,register:renderRegister,forgot:renderForgot,reset:renderReset,verify:renderVerify})[page]();return;}
     try{await ensureAuth();await loadGroups();const fn={dashboard:renderDashboard,groups:renderGroups,"group-details":renderGroupDetails,expenses:renderExpenses,savings:renderSavings,reports:renderReports,settings:renderSettings}[page]||renderDashboard;await fn();}catch(e){if(!location.pathname.endsWith("login.html")){app.innerHTML=`<main class="fatal"><img src="assets/moneyx-logo.svg"><h1>MoneyX could not load</h1><p>${esc(e.message)}</p><a class="button primary" href="login.html">Go to sign in</a></main>`;}}
   }
+  if ("serviceWorker" in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register("./service-worker.js").catch(error => {
+      console.error("MoneyX service worker registration failed:", error);
+    });
+  }
   renderPage();
 })();

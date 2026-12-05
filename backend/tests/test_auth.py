@@ -10,12 +10,11 @@ from config import get_settings
 from fastapi.testclient import TestClient
 from models.session import UserSession
 from models.user import AuthToken, User
-from security.password import verify_password
+from security.password import hash_token, verify_password
+from services import auth_service
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from services import auth_service
-from security.password import hash_token
 from tests.conftest import extract_token_from_email, register_and_verify_user
 
 
